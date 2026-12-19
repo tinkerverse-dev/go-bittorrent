@@ -10,8 +10,20 @@ import (
 	"strconv"
 )
 
+const (
+	maxStringLen = 64 * 1024 * 1024
+	maxDepth     = 128
+)
+
 // Decode parses one Bencode value (int64, string, []any, or map[string]any) from r.
 func Decode(r *bufio.Reader) (any, error) {
+	return decodeDepth(r, 0)
+}
+
+func decodeDepth(r *bufio.Reader, depth int) (any, error) {
+	if depth > maxDepth {
+		return nil, errors.New("bencode nesting exceeds maximum depth")
+	}
 	ch, err := r.ReadByte()
 	if err != nil {
 		return nil, err
@@ -22,13 +34,20 @@ func Decode(r *bufio.Reader) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		n, err := strconv.ParseInt(line[:len(line)-1], 10, 64)
+		numStr := line[:len(line)-1]
+		if len(numStr) == 0 {
+			return nil, errors.New("empty bencode integer")
+		}
+		if numStr == "-0" || (len(numStr) > 1 && numStr[0] == '0') || (len(numStr) > 2 && numStr[0] == '-' && numStr[1] == '0') {
+			return nil, fmt.Errorf("non-canonical bencode integer %q", numStr)
+		}
+		n, err := strconv.ParseInt(numStr, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("invalid bencode integer: %w", err)
 		}
 		return n, nil
 	case 'l':
-		var list []any
+		list := make([]any, 0)
 		for {
 			peek, err := r.Peek(1)
 			if err != nil {
@@ -38,7 +57,7 @@ func Decode(r *bufio.Reader) (any, error) {
 				_, _ = r.ReadByte()
 				return list, nil
 			}
-			v, err := Decode(r)
+			v, err := decodeDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -55,7 +74,7 @@ func Decode(r *bufio.Reader) (any, error) {
 				_, _ = r.ReadByte()
 				return dict, nil
 			}
-			kRaw, err := Decode(r)
+			kRaw, err := decodeDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -63,7 +82,7 @@ func Decode(r *bufio.Reader) (any, error) {
 			if !ok {
 				return nil, errors.New("bencode dict key must be string")
 			}
-			val, err := Decode(r)
+			val, err := decodeDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -78,9 +97,16 @@ func Decode(r *bufio.Reader) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		n, err := strconv.Atoi(lenStr[:len(lenStr)-1])
+		rawLen := lenStr[:len(lenStr)-1]
+		if len(rawLen) > 1 && rawLen[0] == '0' {
+			return nil, fmt.Errorf("non-canonical bencode string length %q", rawLen)
+		}
+		n, err := strconv.Atoi(rawLen)
 		if err != nil || n < 0 {
 			return nil, errors.New("invalid bencode byte string length")
+		}
+		if n > maxStringLen {
+			return nil, fmt.Errorf("bencode byte string length %d exceeds limit", n)
 		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(r, buf); err != nil {

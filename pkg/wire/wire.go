@@ -23,6 +23,35 @@ const (
 	MsgPiece         MessageID = 7
 )
 
+// Bitfield represents the pieces a peer advertises as available (MSB-first per BEP 0003).
+type Bitfield []byte
+
+// HasPiece reports whether piece idx is marked present in bf.
+func (bf Bitfield) HasPiece(idx int) bool {
+	if idx < 0 {
+		return false
+	}
+	byteIdx := idx / 8
+	bitOffset := uint(7 - (idx % 8))
+	if byteIdx >= len(bf) {
+		return false
+	}
+	return (bf[byteIdx]>>bitOffset)&1 != 0
+}
+
+// SetPiece marks piece idx present in bf if within bounds.
+func (bf Bitfield) SetPiece(idx int) {
+	if idx < 0 {
+		return
+	}
+	byteIdx := idx / 8
+	bitOffset := uint(7 - (idx % 8))
+	if byteIdx >= len(bf) {
+		return
+	}
+	bf[byteIdx] |= 1 << bitOffset
+}
+
 // Handshake represents the 68-byte BitTorrent connection handshake.
 type Handshake struct {
 	InfoHash [20]byte
@@ -68,6 +97,54 @@ type Message struct {
 	KeepAlive bool
 	ID        MessageID
 	Payload   []byte
+}
+
+// FormatRequest builds a MsgRequest for a piece block.
+func FormatRequest(index, begin, length int) Message {
+	payload := make([]byte, 12)
+	binary.BigEndian.PutUint32(payload[0:4], uint32(index))
+	binary.BigEndian.PutUint32(payload[4:8], uint32(begin))
+	binary.BigEndian.PutUint32(payload[8:12], uint32(length))
+	return Message{ID: MsgRequest, Payload: payload}
+}
+
+// FormatHave builds a MsgHave announcing piece index.
+func FormatHave(index int) Message {
+	payload := make([]byte, 4)
+	binary.BigEndian.PutUint32(payload, uint32(index))
+	return Message{ID: MsgHave, Payload: payload}
+}
+
+// ParseHave extracts the piece index from a MsgHave message.
+func ParseHave(msg Message) (int, error) {
+	if msg.ID != MsgHave {
+		return 0, fmt.Errorf("expected MsgHave (%d), got %d", MsgHave, msg.ID)
+	}
+	if len(msg.Payload) != 4 {
+		return 0, fmt.Errorf("expected 4-byte Have payload, got %d", len(msg.Payload))
+	}
+	return int(binary.BigEndian.Uint32(msg.Payload)), nil
+}
+
+// ParsePiece validates a MsgPiece frame and copies its block into buf at begin.
+func ParsePiece(expectedIndex int, buf []byte, msg Message) (int, error) {
+	if msg.ID != MsgPiece {
+		return 0, fmt.Errorf("expected MsgPiece (%d), got %d", MsgPiece, msg.ID)
+	}
+	if len(msg.Payload) < 8 {
+		return 0, fmt.Errorf("piece payload too short: %d", len(msg.Payload))
+	}
+	parsedIdx := int(binary.BigEndian.Uint32(msg.Payload[0:4]))
+	if parsedIdx != expectedIndex {
+		return 0, fmt.Errorf("expected piece %d, got %d", expectedIndex, parsedIdx)
+	}
+	begin := int(binary.BigEndian.Uint32(msg.Payload[4:8]))
+	block := msg.Payload[8:]
+	if begin < 0 || begin > len(buf) || begin+len(block) > len(buf) {
+		return 0, fmt.Errorf("piece block [%d..%d] out of bounds for piece size %d", begin, begin+len(block), len(buf))
+	}
+	copy(buf[begin:], block)
+	return len(block), nil
 }
 
 // WriteMessage writes m onto w.

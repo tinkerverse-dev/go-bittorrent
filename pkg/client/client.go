@@ -14,9 +14,66 @@ import (
 	"github.com/tinkerverse-dev/go-bittorrent/pkg/wire"
 )
 
+// MaxBlockSize is the canonical 16 KiB BitTorrent piece request block size.
+const MaxBlockSize = 16384
+
 type pieceResult struct {
 	idx  int
 	data []byte
+}
+
+type workQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []int
+	closed bool
+}
+
+func newWorkQueue(numPieces int) *workQueue {
+	q := &workQueue{items: make([]int, numPieces)}
+	for i := 0; i < numPieces; i++ {
+		q.items[i] = i
+	}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *workQueue) popFor(bf wire.Bitfield) (int, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for {
+		if q.closed {
+			return 0, false
+		}
+		for i, idx := range q.items {
+			if len(bf) == 0 || bf.HasPiece(idx) {
+				q.items = append(q.items[:i], q.items[i+1:]...)
+				return idx, true
+			}
+		}
+		// Remaining pieces are not held by this peer; wait until requeued or closed
+		if len(q.items) == 0 {
+			q.cond.Wait()
+			continue
+		}
+		return 0, false
+	}
+}
+
+func (q *workQueue) requeue(idx int) {
+	q.mu.Lock()
+	if !q.closed {
+		q.items = append(q.items, idx)
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+}
+
+func (q *workQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.cond.Broadcast()
+	q.mu.Unlock()
 }
 
 // Download downloads all pieces of t concurrently from peerAddrs and returns the reassembled file bytes.
@@ -25,33 +82,34 @@ func Download(t *metainfo.Torrent, peerAddrs []string, peerID [20]byte) ([]byte,
 		return nil, errors.New("no peers available")
 	}
 	numPieces := len(t.PieceHashes)
-	jobs := make(chan int, numPieces)
-	for i := 0; i < numPieces; i++ {
-		jobs <- i
-	}
-
+	queue := newWorkQueue(numPieces)
 	results := make(chan pieceResult, numPieces)
 	errCh := make(chan error, len(peerAddrs))
 
 	var wg sync.WaitGroup
-	var failMu sync.Mutex
-	failed := 0
+	var doneMu sync.Mutex
+	finishedWorkers := 0
 
 	for _, addr := range peerAddrs {
 		wg.Add(1)
 		go func(peerAddr string) {
 			defer wg.Done()
-			if err := peerWorker(peerAddr, t, peerID, jobs, results); err != nil {
-				failMu.Lock()
-				failed++
-				failMu.Unlock()
+			err := peerWorker(peerAddr, t, peerID, queue, results)
+			doneMu.Lock()
+			finishedWorkers++
+			allExited := finishedWorkers == len(peerAddrs)
+			doneMu.Unlock()
+			if err != nil {
 				errCh <- err
+			} else if allExited {
+				errCh <- errors.New("peers exited before completing all pieces")
 			}
 		}(addr)
 	}
 
 	out := make([]byte, t.Length)
 	donePieces := 0
+	var lastErr error
 	for donePieces < numPieces {
 		select {
 		case res := <-results:
@@ -59,14 +117,37 @@ func Download(t *metainfo.Torrent, peerAddrs []string, peerID [20]byte) ([]byte,
 			copy(out[start:], res.data)
 			donePieces++
 			if donePieces == numPieces {
-				close(jobs)
+				queue.close()
 			}
 		case err := <-errCh:
-			failMu.Lock()
-			allDead := failed == len(peerAddrs)
-			failMu.Unlock()
+			lastErr = err
+			doneMu.Lock()
+			allDead := finishedWorkers == len(peerAddrs)
+			doneMu.Unlock()
 			if allDead {
-				return nil, fmt.Errorf("all peers failed, last error: %w", err)
+				// Drain any already-verified piece sitting in results before failing
+				drained := false
+				for {
+					select {
+					case res := <-results:
+						start := int64(res.idx) * t.PieceLength
+						copy(out[start:], res.data)
+						donePieces++
+						drained = true
+					default:
+						drained = false
+					}
+					if !drained {
+						break
+					}
+				}
+				if donePieces == numPieces {
+					queue.close()
+					break
+				}
+				queue.close()
+				wg.Wait()
+				return nil, fmt.Errorf("all peers failed, last error: %w", lastErr)
 			}
 		}
 	}
@@ -74,12 +155,13 @@ func Download(t *metainfo.Torrent, peerAddrs []string, peerID [20]byte) ([]byte,
 	return out, nil
 }
 
-func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, jobs chan int, results chan<- pieceResult) error {
+func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, queue *workQueue, results chan<- pieceResult) error {
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	if _, err := conn.Write((wire.Handshake{InfoHash: t.InfoHash, PeerID: peerID}).Encode()); err != nil {
 		return err
@@ -96,42 +178,70 @@ func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, jobs chan int
 		return err
 	}
 
+	var bf wire.Bitfield
 	choked := true
 	for choked {
 		msg, err := wire.ReadMessage(conn)
 		if err != nil {
 			return err
 		}
-		if msg.ID == wire.MsgUnchoke {
+		if msg.KeepAlive {
+			continue
+		}
+		switch msg.ID {
+		case wire.MsgBitfield:
+			bf = append(wire.Bitfield(nil), msg.Payload...)
+		case wire.MsgHave:
+			if idx, err := wire.ParseHave(msg); err == nil {
+				bf.SetPiece(idx)
+			}
+		case wire.MsgUnchoke:
 			choked = false
 		}
 	}
 
-	for idx := range jobs {
-		expectedSize := pieceSize(t, idx)
-		reqPayload := make([]byte, 12)
-		binary.BigEndian.PutUint32(reqPayload[0:4], uint32(idx))
-		binary.BigEndian.PutUint32(reqPayload[4:8], 0)
-		binary.BigEndian.PutUint32(reqPayload[8:12], uint32(expectedSize))
+	for {
+		idx, ok := queue.popFor(bf)
+		if !ok {
+			return nil
+		}
+		expectedSize := int(pieceSize(t, idx))
+		pieceBuf := make([]byte, expectedSize)
 
-		if err := wire.WriteMessage(conn, wire.Message{ID: wire.MsgRequest, Payload: reqPayload}); err != nil {
-			jobs <- idx
-			return err
+		downloaded := 0
+		for downloaded < expectedSize {
+			blockLen := MaxBlockSize
+			if expectedSize-downloaded < blockLen {
+				blockLen = expectedSize - downloaded
+			}
+			req := wire.FormatRequest(idx, downloaded, blockLen)
+			if err := wire.WriteMessage(conn, req); err != nil {
+				queue.requeue(idx)
+				return err
+			}
+			msg, err := wire.ReadMessage(conn)
+			if err != nil {
+				queue.requeue(idx)
+				return fmt.Errorf("failed receiving piece %d: %w", idx, err)
+			}
+			if msg.KeepAlive {
+				continue
+			}
+			n, err := wire.ParsePiece(idx, pieceBuf, msg)
+			if err != nil {
+				queue.requeue(idx)
+				return err
+			}
+			downloaded += n
 		}
-		msg, err := wire.ReadMessage(conn)
-		if err != nil || msg.ID != wire.MsgPiece || len(msg.Payload) < 8 {
-			jobs <- idx
-			return fmt.Errorf("failed receiving piece %d: %v", idx, err)
-		}
-		data := msg.Payload[8:]
-		sum := sha1.Sum(data)
+
+		sum := sha1.Sum(pieceBuf)
 		if !bytes.Equal(sum[:], t.PieceHashes[idx][:]) {
-			jobs <- idx
+			queue.requeue(idx)
 			return fmt.Errorf("SHA-1 checksum mismatch on piece %d", idx)
 		}
-		results <- pieceResult{idx: idx, data: data}
+		results <- pieceResult{idx: idx, data: pieceBuf}
 	}
-	return nil
 }
 
 func pieceSize(t *metainfo.Torrent, idx int) int64 {
@@ -143,8 +253,18 @@ func pieceSize(t *metainfo.Torrent, idx int) int64 {
 	return rem
 }
 
-// ServeSeed starts an ephemeral TCP seeder for t serving rawPayload over loopback (returns listener and addr).
+// ServeSeed starts an ephemeral TCP seeder for t serving all pieces over loopback.
 func ServeSeed(t *metainfo.Torrent, rawPayload []byte, seederID [20]byte, corruptPiece int) (net.Listener, string, error) {
+	numPieces := len(t.PieceHashes)
+	bf := make(wire.Bitfield, (numPieces+7)/8)
+	for i := 0; i < numPieces; i++ {
+		bf.SetPiece(i)
+	}
+	return ServePartialSeed(t, rawPayload, seederID, bf, corruptPiece)
+}
+
+// ServePartialSeed starts an ephemeral TCP seeder advertising only the pieces marked in bf.
+func ServePartialSeed(t *metainfo.Torrent, rawPayload []byte, seederID [20]byte, bf wire.Bitfield, corruptPiece int) (net.Listener, string, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, "", err
@@ -155,19 +275,22 @@ func ServeSeed(t *metainfo.Torrent, rawPayload []byte, seederID [20]byte, corrup
 			if err != nil {
 				return
 			}
-			go serveConn(c, t, rawPayload, seederID, corruptPiece)
+			go serveConn(c, t, rawPayload, seederID, bf, corruptPiece)
 		}
 	}()
 	return ln, ln.Addr().String(), nil
 }
 
-func serveConn(c net.Conn, t *metainfo.Torrent, rawPayload []byte, seederID [20]byte, corruptPiece int) {
+func serveConn(c net.Conn, t *metainfo.Torrent, rawPayload []byte, seederID [20]byte, bf wire.Bitfield, corruptPiece int) {
 	defer c.Close()
 	hs, err := wire.ReadHandshake(c)
 	if err != nil || hs.InfoHash != t.InfoHash {
 		return
 	}
 	_, _ = c.Write((wire.Handshake{InfoHash: t.InfoHash, PeerID: seederID}).Encode())
+	if len(bf) > 0 {
+		_ = wire.WriteMessage(c, wire.Message{ID: wire.MsgBitfield, Payload: bf})
+	}
 	_ = wire.WriteMessage(c, wire.Message{ID: wire.MsgUnchoke})
 
 	for {
@@ -175,14 +298,20 @@ func serveConn(c net.Conn, t *metainfo.Torrent, rawPayload []byte, seederID [20]
 		if err != nil {
 			return
 		}
-		if msg.ID != wire.MsgRequest || len(msg.Payload) < 12 {
+		if msg.KeepAlive || msg.ID != wire.MsgRequest || len(msg.Payload) < 12 {
 			continue
 		}
 		idx := int(binary.BigEndian.Uint32(msg.Payload[0:4]))
 		begin := int(binary.BigEndian.Uint32(msg.Payload[4:8]))
 		length := int(binary.BigEndian.Uint32(msg.Payload[8:12]))
+		if idx < 0 || begin < 0 || length <= 0 || idx >= len(t.PieceHashes) {
+			return
+		}
+		if len(bf) > 0 && !bf.HasPiece(idx) {
+			return
+		}
 		start := idx*int(t.PieceLength) + begin
-		if start+length > len(rawPayload) {
+		if start < 0 || start+length > len(rawPayload) {
 			return
 		}
 		chunk := append([]byte(nil), rawPayload[start:start+length]...)
