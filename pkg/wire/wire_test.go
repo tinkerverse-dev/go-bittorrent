@@ -98,4 +98,9 @@ func TestMessagesBitfieldAndPieceHelpers(t *testing.T) {
 	if _, err := ParsePiece(3, make([]byte, 5), Message{ID: MsgPiece, Payload: pPayload}); err == nil {
 		t.Fatal("expected out-of-bounds block error")
 	}
+	emptyBlock := make([]byte, 8)
+	binary.BigEndian.PutUint32(emptyBlock[0:4], 3)
+	if _, err := ParsePiece(3, pieceBuf, Message{ID: MsgPiece, Payload: emptyBlock}); err == nil {
+		t.Fatal("expected empty piece block error")
+	}
 }

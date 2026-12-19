@@ -3,7 +3,10 @@ package client_test
 import (
 	"bytes"
 	"crypto/sha1"
+	"encoding/binary"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/tinkerverse-dev/go-bittorrent/pkg/bencode"
 	"github.com/tinkerverse-dev/go-bittorrent/pkg/client"
@@ -143,5 +146,128 @@ func TestDownloadErrorPaths(t *testing.T) {
 	defer lnOther.Close()
 	if _, err := client.Download(tor, []string{addrOther}, cid); err == nil {
 		t.Fatal("expected failure when peer serves mismatched InfoHash")
+	}
+}
+
+func TestSwarmRecoveryWhenInFlightCorruptPeerFailsAndHaveOnlyPeer(t *testing.T) {
+	payload := append(bytes.Repeat([]byte("A"), 256), bytes.Repeat([]byte("B"), 256)...)
+	payload = append(payload, bytes.Repeat([]byte("C"), 256)...)
+	tor := makeSyntheticTorrent(t, payload, 256)
+
+	var sidA, sidB, sidC, cid [20]byte
+	copy(sidA[:], "-GO0001-PEERA0000001")
+	copy(sidB[:], "-GO0001-PEERB0000002")
+	copy(sidC[:], "-GO0001-PEERC0000003")
+	copy(cid[:], "-GO0001-LEECHER00009")
+
+	// Peer A (healthy) holds pieces {0, 1}
+	bfA := make(wire.Bitfield, 1)
+	bfA.SetPiece(0)
+	bfA.SetPiece(1)
+	lnA, addrA, err := client.ServePartialSeed(tor, payload, sidA, bfA, -1)
+	if err != nil {
+		t.Fatalf("ServePartialSeed A: %v", err)
+	}
+	defer lnA.Close()
+
+	// Peer B holds {1}, delays 120ms then sends corrupt piece 1 while Peer A is idle waiting on in-flight work
+	lnB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen B: %v", err)
+	}
+	defer lnB.Close()
+	go func() {
+		c, err := lnB.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = wire.ReadHandshake(c)
+		_, _ = c.Write((wire.Handshake{InfoHash: tor.InfoHash, PeerID: sidB}).Encode())
+		bfB := make(wire.Bitfield, 1)
+		bfB.SetPiece(1)
+		_ = wire.WriteMessage(c, wire.Message{ID: wire.MsgBitfield, Payload: bfB})
+		_ = wire.WriteMessage(c, wire.Message{ID: wire.MsgUnchoke})
+		for {
+			m, err := wire.ReadMessage(c)
+			if err != nil {
+				return
+			}
+			if m.ID != wire.MsgRequest {
+				continue
+			}
+			idx := binary.BigEndian.Uint32(m.Payload[0:4])
+			time.Sleep(120 * time.Millisecond)
+			bad := make([]byte, 8+256)
+			binary.BigEndian.PutUint32(bad[0:4], idx)
+			_ = wire.WriteMessage(c, wire.Message{ID: wire.MsgPiece, Payload: bad})
+			return
+		}
+	}()
+
+	// Peer C advertises ONLY via MsgHave(2) (no MsgBitfield) after a short delay
+	lnC, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen C: %v", err)
+	}
+	defer lnC.Close()
+	go func() {
+		c, err := lnC.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = wire.ReadHandshake(c)
+		time.Sleep(60 * time.Millisecond)
+		_, _ = c.Write((wire.Handshake{InfoHash: tor.InfoHash, PeerID: sidC}).Encode())
+		_ = wire.WriteMessage(c, wire.FormatHave(2))
+		_ = wire.WriteMessage(c, wire.Message{ID: wire.MsgUnchoke})
+		for {
+			m, err := wire.ReadMessage(c)
+			if err != nil {
+				return
+			}
+			if m.ID != wire.MsgRequest {
+				continue
+			}
+			idx := int(binary.BigEndian.Uint32(m.Payload[0:4]))
+			begin := int(binary.BigEndian.Uint32(m.Payload[4:8]))
+			length := int(binary.BigEndian.Uint32(m.Payload[8:12]))
+			resp := make([]byte, 8+length)
+			binary.BigEndian.PutUint32(resp[0:4], uint32(idx))
+			binary.BigEndian.PutUint32(resp[4:8], uint32(begin))
+			copy(resp[8:], payload[idx*256+begin:idx*256+begin+length])
+			_ = wire.WriteMessage(c, wire.Message{ID: wire.MsgPiece, Payload: resp})
+		}
+	}()
+
+	got, err := client.Download(tor, []string{addrA, lnB.Addr().String(), lnC.Addr().String()}, cid)
+	if err != nil {
+		t.Fatalf("Download should recover requeued in-flight piece from Peer A: %v", err)
+	}
+	if !bytes.Equal(payload, got) {
+		t.Fatal("downloaded payload mismatch after in-flight corrupt recovery")
+	}
+
+	// Uncompletable swarm (both peers only hold piece 0) must return error promptly without deadlock
+	bfOnly0 := make(wire.Bitfield, 1)
+	bfOnly0.SetPiece(0)
+	ln1, addr1, _ := client.ServePartialSeed(tor, payload, sidA, bfOnly0, -1)
+	defer ln1.Close()
+	ln2, addr2, _ := client.ServePartialSeed(tor, payload, sidB, bfOnly0, -1)
+	defer ln2.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Download(tor, []string{addr1, addr2}, cid)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error for incomplete swarm missing pieces 1 and 2")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Download deadlocked on uncompletable swarm")
 	}
 }

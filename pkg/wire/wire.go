@@ -140,6 +140,9 @@ func ParsePiece(expectedIndex int, buf []byte, msg Message) (int, error) {
 	}
 	begin := int(binary.BigEndian.Uint32(msg.Payload[4:8]))
 	block := msg.Payload[8:]
+	if len(block) == 0 {
+		return 0, errors.New("piece block cannot be empty")
+	}
 	if begin < 0 || begin > len(buf) || begin+len(block) > len(buf) {
 		return 0, fmt.Errorf("piece block [%d..%d] out of bounds for piece size %d", begin, begin+len(block), len(buf))
 	}

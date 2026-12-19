@@ -23,10 +23,11 @@ type pieceResult struct {
 }
 
 type workQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	items  []int
-	closed bool
+	mu       sync.Mutex
+	cond     *sync.Cond
+	items    []int
+	inFlight int
+	closed   bool
 }
 
 func newWorkQueue(numPieces int) *workQueue {
@@ -38,7 +39,7 @@ func newWorkQueue(numPieces int) *workQueue {
 	return q
 }
 
-func (q *workQueue) popFor(bf wire.Bitfield) (int, bool) {
+func (q *workQueue) popFor(bf wire.Bitfield, hasBF bool) (int, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for {
@@ -46,13 +47,14 @@ func (q *workQueue) popFor(bf wire.Bitfield) (int, bool) {
 			return 0, false
 		}
 		for i, idx := range q.items {
-			if len(bf) == 0 || bf.HasPiece(idx) {
+			if !hasBF || bf.HasPiece(idx) {
 				q.items = append(q.items[:i], q.items[i+1:]...)
+				q.inFlight++
 				return idx, true
 			}
 		}
-		// Remaining pieces are not held by this peer; wait until requeued or closed
-		if len(q.items) == 0 {
+		// Wait while other peers have pieces in flight that could fail and be requeued.
+		if q.inFlight > 0 {
 			q.cond.Wait()
 			continue
 		}
@@ -60,12 +62,24 @@ func (q *workQueue) popFor(bf wire.Bitfield) (int, bool) {
 	}
 }
 
+func (q *workQueue) complete() {
+	q.mu.Lock()
+	if q.inFlight > 0 {
+		q.inFlight--
+	}
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
 func (q *workQueue) requeue(idx int) {
 	q.mu.Lock()
+	if q.inFlight > 0 {
+		q.inFlight--
+	}
 	if !q.closed {
 		q.items = append(q.items, idx)
-		q.cond.Broadcast()
 	}
+	q.cond.Broadcast()
 	q.mu.Unlock()
 }
 
@@ -179,6 +193,13 @@ func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, queue *workQu
 	}
 
 	var bf wire.Bitfield
+	hasBF := false
+	ensureBF := func() {
+		if len(bf) == 0 {
+			bf = make(wire.Bitfield, (len(t.PieceHashes)+7)/8)
+		}
+		hasBF = true
+	}
 	choked := true
 	for choked {
 		msg, err := wire.ReadMessage(conn)
@@ -191,8 +212,10 @@ func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, queue *workQu
 		switch msg.ID {
 		case wire.MsgBitfield:
 			bf = append(wire.Bitfield(nil), msg.Payload...)
+			hasBF = true
 		case wire.MsgHave:
 			if idx, err := wire.ParseHave(msg); err == nil {
+				ensureBF()
 				bf.SetPiece(idx)
 			}
 		case wire.MsgUnchoke:
@@ -201,7 +224,7 @@ func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, queue *workQu
 	}
 
 	for {
-		idx, ok := queue.popFor(bf)
+		idx, ok := queue.popFor(bf, hasBF)
 		if !ok {
 			return nil
 		}
@@ -219,20 +242,37 @@ func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, queue *workQu
 				queue.requeue(idx)
 				return err
 			}
-			msg, err := wire.ReadMessage(conn)
-			if err != nil {
-				queue.requeue(idx)
-				return fmt.Errorf("failed receiving piece %d: %w", idx, err)
+			for {
+				msg, err := wire.ReadMessage(conn)
+				if err != nil {
+					queue.requeue(idx)
+					return fmt.Errorf("failed receiving piece %d: %w", idx, err)
+				}
+				if msg.KeepAlive {
+					continue
+				}
+				if msg.ID == wire.MsgHave {
+					if haveIdx, herr := wire.ParseHave(msg); herr == nil {
+						ensureBF()
+						bf.SetPiece(haveIdx)
+					}
+					continue
+				}
+				if msg.ID == wire.MsgPiece && len(msg.Payload) >= 8 {
+					begin := int(binary.BigEndian.Uint32(msg.Payload[4:8]))
+					if begin != downloaded {
+						queue.requeue(idx)
+						return fmt.Errorf("unexpected piece %d block offset %d (want %d)", idx, begin, downloaded)
+					}
+				}
+				n, err := wire.ParsePiece(idx, pieceBuf, msg)
+				if err != nil {
+					queue.requeue(idx)
+					return err
+				}
+				downloaded += n
+				break
 			}
-			if msg.KeepAlive {
-				continue
-			}
-			n, err := wire.ParsePiece(idx, pieceBuf, msg)
-			if err != nil {
-				queue.requeue(idx)
-				return err
-			}
-			downloaded += n
 		}
 
 		sum := sha1.Sum(pieceBuf)
@@ -241,6 +281,7 @@ func peerWorker(addr string, t *metainfo.Torrent, peerID [20]byte, queue *workQu
 			return fmt.Errorf("SHA-1 checksum mismatch on piece %d", idx)
 		}
 		results <- pieceResult{idx: idx, data: pieceBuf}
+		queue.complete()
 	}
 }
 
