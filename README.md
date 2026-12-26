@@ -1,5 +1,8 @@
 # go-bittorrent
 
+[![CI](https://github.com/tinkerverse-dev/go-bittorrent/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/go-bittorrent/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A BitTorrent peer-wire client and metainfo toolkit in pure Go (zero external dependencies) covering canonical Bencode serialization, `.torrent` SHA-1 `InfoHash` derivation, BEP 0009 magnet URIs (hex and Base32), BEP 0023 compact peers, tracker URL/response codecs, and concurrent multi-block TCP downloading with piece-level SHA-1 verification.
 
 ## Architecture
