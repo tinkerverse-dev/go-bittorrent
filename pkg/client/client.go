@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync"
 	"time"
@@ -342,26 +343,35 @@ func serveConn(c net.Conn, t *metainfo.Torrent, rawPayload []byte, seederID [20]
 		if msg.KeepAlive || msg.ID != wire.MsgRequest || len(msg.Payload) < 12 {
 			continue
 		}
-		idx := int(binary.BigEndian.Uint32(msg.Payload[0:4]))
-		begin := int(binary.BigEndian.Uint32(msg.Payload[4:8]))
-		length := int(binary.BigEndian.Uint32(msg.Payload[8:12]))
-		if idx < 0 || begin < 0 || length <= 0 || idx >= len(t.PieceHashes) {
+		if t.PieceLength <= 0 || t.PieceLength > int64(len(rawPayload)) {
 			return
 		}
+		idx64 := int64(binary.BigEndian.Uint32(msg.Payload[0:4]))
+		begin64 := int64(binary.BigEndian.Uint32(msg.Payload[4:8]))
+		length64 := int64(binary.BigEndian.Uint32(msg.Payload[8:12]))
+		if idx64 < 0 || begin64 < 0 || length64 <= 0 || idx64 >= int64(len(t.PieceHashes)) {
+			return
+		}
+		idx := int(idx64)
 		if len(bf) > 0 && !bf.HasPiece(idx) {
 			return
 		}
-		start := idx*int(t.PieceLength) + begin
-		if start < 0 || start+length > len(rawPayload) {
+		if idx64 > math.MaxInt64/t.PieceLength {
 			return
 		}
+		start64 := idx64*t.PieceLength + begin64
+		if start64 < 0 || start64 > int64(len(rawPayload)) || length64 > int64(len(rawPayload))-start64 {
+			return
+		}
+		start := int(start64)
+		length := int(length64)
 		chunk := append([]byte(nil), rawPayload[start:start+length]...)
 		if idx == corruptPiece && len(chunk) > 0 {
 			chunk[0] ^= 0xFF
 		}
 		respPayload := make([]byte, 8+len(chunk))
 		binary.BigEndian.PutUint32(respPayload[0:4], uint32(idx))
-		binary.BigEndian.PutUint32(respPayload[4:8], uint32(begin))
+		binary.BigEndian.PutUint32(respPayload[4:8], uint32(begin64))
 		copy(respPayload[8:], chunk)
 		if err := wire.WriteMessage(c, wire.Message{ID: wire.MsgPiece, Payload: respPayload}); err != nil {
 			return

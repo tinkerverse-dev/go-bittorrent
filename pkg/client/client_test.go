@@ -271,3 +271,46 @@ func TestSwarmRecoveryWhenInFlightCorruptPeerFailsAndHaveOnlyPeer(t *testing.T) 
 		t.Fatal("Download deadlocked on uncompletable swarm")
 	}
 }
+
+func TestServeSeedRejectsOversizedPieceLengthAndBounds(t *testing.T) {
+	payload := bytes.Repeat([]byte("A"), 256)
+	badTor := &metainfo.Torrent{
+		Name:        "bad.bin",
+		Length:      256,
+		PieceLength: 1 << 40,
+		PieceHashes: [][20]byte{{}},
+	}
+	var sid [20]byte
+	copy(sid[:], "-TEST01-OVERFLOW0000")
+	ln, addr, err := client.ServePartialSeed(badTor, payload, sid, nil, -1)
+	if err != nil {
+		t.Fatalf("ServePartialSeed: %v", err)
+	}
+	defer ln.Close()
+
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+
+	var cid [20]byte
+	copy(cid[:], "-TEST01-CLIENT000000")
+	if _, err := conn.Write((wire.Handshake{InfoHash: badTor.InfoHash, PeerID: cid}).Encode()); err != nil {
+		t.Fatalf("write handshake: %v", err)
+	}
+	if _, err := wire.ReadHandshake(conn); err != nil {
+		t.Fatalf("read handshake: %v", err)
+	}
+	// Drain unchoke
+	_, _ = wire.ReadMessage(conn)
+
+	// Send a piece request; server must close cleanly without panic/overflow.
+	req := make([]byte, 12)
+	binary.BigEndian.PutUint32(req[8:12], 64)
+	_ = wire.WriteMessage(conn, wire.Message{ID: wire.MsgRequest, Payload: req})
+	if _, err := wire.ReadMessage(conn); err == nil {
+		t.Fatal("expected server to reject oversized PieceLength and close connection")
+	}
+}
